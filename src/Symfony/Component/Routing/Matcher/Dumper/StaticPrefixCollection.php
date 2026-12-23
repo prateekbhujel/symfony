@@ -38,6 +38,15 @@ class StaticPrefixCollection
      */
     private array $items = [];
 
+    private int $lastDynamicNoStatic = -1;
+
+    private bool $indexed = true;
+
+    /**
+     * @var array<string, int>
+     */
+    private array $byFirstByte = [];
+
     public function __construct(
         private string $prefix = '/',
     ) {
@@ -62,10 +71,63 @@ class StaticPrefixCollection
     public function addRoute(string $prefix, array|self $route): void
     {
         [$prefix, $staticPrefix] = $this->getCommonPrefix($prefix, $prefix);
+        $this->addPreparedRoute($prefix, $staticPrefix, $route);
+    }
+
+    private function addPreparedRoute(string $prefix, string $staticPrefix, array|self $route): void
+    {
+        if ($this->indexed && !str_starts_with($prefix, $this->prefix)) {
+            $this->indexed = false;
+            $this->byFirstByte = [];
+        }
+
+        if ($this->indexed) {
+            if ($prefix === $this->prefix) {
+                $this->staticPrefixes[] = $staticPrefix;
+                $this->prefixes[] = $prefix;
+                $this->items[] = $route;
+
+                return;
+            }
+
+            if ($this->prefix === $staticPrefix) {
+                $last = \count($this->items) - 1;
+                if (0 <= $last) {
+                    [$commonPrefix, $commonStaticPrefix] = $this->getCommonPrefix($prefix, $this->prefixes[$last]);
+                    if ($this->prefix !== $commonPrefix) {
+                        $this->mergeRoute($last, $prefix, $staticPrefix, $route, $commonPrefix, $commonStaticPrefix);
+
+                        return;
+                    }
+                }
+
+                $this->lastDynamicNoStatic = \count($this->items);
+                $this->staticPrefixes[] = $staticPrefix;
+                $this->prefixes[] = $prefix;
+                $this->items[] = $route;
+
+                return;
+            }
+
+            if (null !== $key = $this->firstStaticKey($prefix)) {
+                $i = $this->byFirstByte[$key] ?? -1;
+                if ($i > $this->lastDynamicNoStatic) {
+                    [$commonPrefix, $commonStaticPrefix] = $this->getCommonPrefix($prefix, $this->prefixes[$i]);
+                    $this->mergeRoute($i, $prefix, $staticPrefix, $route, $commonPrefix, $commonStaticPrefix);
+
+                    return;
+                }
+
+                $this->byFirstByte[$key] = \count($this->items);
+                $this->staticPrefixes[] = $staticPrefix;
+                $this->prefixes[] = $prefix;
+                $this->items[] = $route;
+
+                return;
+            }
+        }
 
         for ($i = \count($this->items) - 1; 0 <= $i; --$i) {
-            $item = $this->items[$i];
-
             [$commonPrefix, $commonStaticPrefix] = $this->getCommonPrefix($prefix, $this->prefixes[$i]);
 
             if ($this->prefix === $commonPrefix) {
@@ -94,29 +156,99 @@ class StaticPrefixCollection
                 continue;
             }
 
-            if ($item instanceof self && $this->prefixes[$i] === $commonPrefix) {
-                // the new route is a child of a previous one, let's nest it
-                $item->addRoute($prefix, $route);
-            } else {
-                // the new route and a previous one have a common prefix, let's merge them
-                $child = new self($commonPrefix);
-                [$child->prefixes[0], $child->staticPrefixes[0]] = $child->getCommonPrefix($this->prefixes[$i], $this->prefixes[$i]);
-                [$child->prefixes[1], $child->staticPrefixes[1]] = $child->getCommonPrefix($prefix, $prefix);
-                $child->items = [$this->items[$i], $route];
-
-                $this->staticPrefixes[$i] = $commonStaticPrefix;
-                $this->prefixes[$i] = $commonPrefix;
-                $this->items[$i] = $child;
-            }
+            $this->mergeRoute($i, $prefix, $staticPrefix, $route, $commonPrefix, $commonStaticPrefix);
 
             return;
         }
 
         // No optimised case was found, in this case we simple add the route for possible
         // grouping when new routes are added.
+        $idx = \count($this->items);
         $this->staticPrefixes[] = $staticPrefix;
         $this->prefixes[] = $prefix;
         $this->items[] = $route;
+        $this->indexItem($idx);
+    }
+
+    private function mergeRoute(int $i, string $prefix, string $staticPrefix, array|self $route, string $commonPrefix, string $commonStaticPrefix): void
+    {
+        $item = $this->items[$i];
+        $commonLen = \strlen($commonPrefix);
+
+        if ($item instanceof self && $this->prefixes[$i] === $commonPrefix) {
+            // the new route is a child of a previous one, let's nest it
+            if ($commonLen <= \strlen($staticPrefix)) {
+                $item->addPreparedRoute($prefix, $staticPrefix, $route);
+            } else {
+                $item->addRoute($prefix, $route);
+            }
+        } else {
+            // the new route and a previous one have a common prefix, let's merge them
+            $child = new self($commonPrefix);
+            [$child->prefixes[0], $child->staticPrefixes[0]] = $commonLen <= \strlen($this->staticPrefixes[$i])
+                ? [$this->prefixes[$i], $this->staticPrefixes[$i]]
+                : $child->getCommonPrefix($this->prefixes[$i], $this->prefixes[$i]);
+            [$child->prefixes[1], $child->staticPrefixes[1]] = $commonLen <= \strlen($staticPrefix)
+                ? [$prefix, $staticPrefix]
+                : $child->getCommonPrefix($prefix, $prefix);
+            $child->items = [$this->items[$i], $route];
+            $child->indexItem(0);
+            $child->indexItem(1);
+
+            $this->staticPrefixes[$i] = $commonStaticPrefix;
+            $this->prefixes[$i] = $commonPrefix;
+            $this->items[$i] = $child;
+        }
+    }
+
+    private function indexItem(int $idx): void
+    {
+        if (!$this->indexed) {
+            return;
+        }
+
+        $prefix = $this->prefixes[$idx];
+        $staticPrefix = $this->staticPrefixes[$idx];
+
+        if (!str_starts_with($prefix, $this->prefix)) {
+            $this->indexed = false;
+            $this->byFirstByte = [];
+
+            return;
+        }
+
+        if ($this->prefix === $staticPrefix) {
+            if ($this->prefix !== $prefix) {
+                $this->lastDynamicNoStatic = $idx;
+            }
+
+            return;
+        }
+
+        if (null !== $key = $this->firstStaticKey($prefix)) {
+            $this->byFirstByte[$key] = $idx;
+        }
+    }
+
+    private function firstStaticKey(string $prefix): ?string
+    {
+        $baseLength = \strlen($this->prefix);
+        if (!isset($prefix[$baseLength]) || !str_starts_with($prefix, $this->prefix)) {
+            return null;
+        }
+
+        $ch = $prefix[$baseLength];
+        if ('(' === $ch || \ord($ch) >= 0x80) {
+            return null;
+        }
+
+        if ('\\' === $ch) {
+            return isset($prefix[$baseLength + 1]) && \ord($prefix[$baseLength + 1]) < 0x80
+                ? $ch.$prefix[$baseLength + 1]
+                : null;
+        }
+
+        return $ch;
     }
 
     /**
@@ -143,52 +275,68 @@ class StaticPrefixCollection
     private function getCommonPrefix(string $prefix, string $anotherPrefix): array
     {
         $baseLength = \strlen($this->prefix);
-        $end = min(\strlen($prefix), \strlen($anotherPrefix));
+        $same = $prefix === $anotherPrefix;
+        $end = $same ? \strlen($prefix) : min(\strlen($prefix), \strlen($anotherPrefix));
+        $limit = $same ? $end : ($baseLength < $end
+            ? $baseLength + strspn(substr($prefix, $baseLength) ^ substr($anotherPrefix, $baseLength), "\0")
+            : $baseLength);
         $staticLength = null;
-        set_error_handler(self::handleError(...));
 
-        try {
-            for ($i = $baseLength; $i < $end && $prefix[$i] === $anotherPrefix[$i]; ++$i) {
-                if ('(' === $prefix[$i]) {
-                    $staticLength ??= $i;
-                    for ($j = 1 + $i, $n = 1; $j < $end && 0 < $n; ++$j) {
-                        if ($prefix[$j] !== $anotherPrefix[$j]) {
-                            break 2;
-                        }
-                        if ('(' === $prefix[$j]) {
-                            ++$n;
-                        } elseif (')' === $prefix[$j]) {
-                            --$n;
-                        } elseif ('\\' === $prefix[$j] && (++$j === $end || $prefix[$j] !== $anotherPrefix[$j])) {
-                            --$j;
-                            break;
-                        }
-                    }
-                    if (0 < $n) {
+        $i = $baseLength;
+        while ($i < $limit) {
+            $i += strcspn($prefix, '(\\', $i, $limit - $i);
+            if ($i >= $limit) {
+                break;
+            }
+            if ('(' === $prefix[$i]) {
+                $staticLength ??= $i;
+                $j = 1 + $i;
+                $n = 1;
+                while ($j < $limit && 0 < $n) {
+                    $j += strcspn($prefix, '()\\', $j, $limit - $j);
+                    if ($j >= $limit) {
                         break;
                     }
+                    if ('(' === $prefix[$j]) {
+                        ++$n;
+                    } elseif (')' === $prefix[$j]) {
+                        --$n;
+                    } elseif ('\\' === $prefix[$j] && ++$j === $limit) {
+                        --$j;
+                        break;
+                    }
+                    ++$j;
+                }
+                if (0 < $n) {
+                    break;
+                }
+                if (!$same) {
                     if (('?' === ($prefix[$j] ?? '') || '?' === ($anotherPrefix[$j] ?? '')) && ($prefix[$j] ?? '') !== ($anotherPrefix[$j] ?? '')) {
                         break;
                     }
                     $subPattern = substr($prefix, $i, $j - $i);
-                    if ($prefix !== $anotherPrefix && !preg_match('/^\(\[[^\]]++\]\+\+\)$/', $subPattern) && !self::isFixedLength($subPattern)) {
+                    if (!preg_match('/^\(\[[^\]]++\]\+\+\)$/', $subPattern) && !self::isFixedLength($subPattern)) {
                         // sub-patterns of variable length are not considered as common prefixes because their greediness would break in-order matching
                         break;
                     }
-                    $i = $j - 1;
-                } elseif ('\\' === $prefix[$i] && (++$i === $end || $prefix[$i] !== $anotherPrefix[$i])) {
-                    --$i;
-                    break;
                 }
+                $i = $j;
+            } elseif (++$i === $limit) {
+                --$i;
+                break;
+            } else {
+                ++$i;
             }
-        } finally {
-            restore_error_handler();
         }
-        if ($i < $end && 0b10 === (\ord($prefix[$i]) >> 6) && preg_match('//u', $prefix.' '.$anotherPrefix)) {
+        if (!$same && $i < $end && 0b10 === (\ord($prefix[$i]) >> 6) && preg_match('//u', $prefix.' '.$anotherPrefix)) {
             do {
                 // Prevent cutting in the middle of an UTF-8 characters
                 --$i;
             } while (0b10 === (\ord($prefix[$i]) >> 6));
+        }
+
+        if ($same && $i === $end) {
+            return [$prefix, null === $staticLength ? $prefix : substr($prefix, 0, $staticLength)];
         }
 
         return [substr($prefix, 0, $i), substr($prefix, 0, $staticLength ?? $i)];
@@ -201,15 +349,21 @@ class StaticPrefixCollection
     {
         static $isProbeReliable;
 
-        // A lookbehind assertion compiles only when its length is bounded, and PCRE2 >= 10.43 accepts a
-        // variable length of up to 255 characters. Padding the assertion with a fixed length of 256 pushes
-        // any variable-length sub-pattern past that limit, on every PCRE2 version. Should a future version
-        // raise the limit, the probe below stops being conclusive and no sub-pattern is merged anymore.
-        if (null === $isProbeReliable) {
-            $isProbeReliable = !preg_match('{(?<!(a{1,2}).{256})}', '');
-        }
+        set_error_handler(self::handleError(...));
 
-        return $isProbeReliable && 1 === preg_match('{(?<!'.$subPattern.'.{256})}', '');
+        try {
+            // A lookbehind assertion compiles only when its length is bounded, and PCRE2 >= 10.43 accepts a
+            // variable length of up to 255 characters. Padding the assertion with a fixed length of 256 pushes
+            // any variable-length sub-pattern past that limit, on every PCRE2 version. Should a future version
+            // raise the limit, the probe below stops being conclusive and no sub-pattern is merged anymore.
+            if (null === $isProbeReliable) {
+                $isProbeReliable = !preg_match('{(?<!(a{1,2}).{256})}', '');
+            }
+
+            return $isProbeReliable && 1 === preg_match('{(?<!'.$subPattern.'.{256})}', '');
+        } finally {
+            restore_error_handler();
+        }
     }
 
     public static function handleError(int $type, string $msg): bool
